@@ -20,9 +20,10 @@ set -o pipefail
 # Processes a directory, handling control files and executing items.
 dirflow() {
     local dir="${1-.}"
-    local input_data
-    # Read from stdin if available, otherwise start with empty data.
-    [ ! -t 0 ] && input_data=$(cat) || input_data=""
+    local input_data=""
+    if [ ! -t 0 ]; then
+        input_data=$(cat) || return
+    fi
 
     debug_log "$dir" "input" "$input_data"
 
@@ -36,11 +37,13 @@ dirflow() {
         return
     fi
     
+    # Bash clears errexit inside command substitutions. Propagate a failed
+    # stage before logging, emitting output or starting the next stage.
     local output_data
     if [ -f "$dir/.loop" ]; then
-        output_data=$(handle_loop "$dir" "$input_data")
+        output_data=$(handle_loop "$dir" "$input_data") || return
     else
-        output_data=$(process_items "$dir" "$input_data")
+        output_data=$(process_items "$dir" "$input_data") || return
     fi
 
     debug_log "$dir" "output" "$output_data"
@@ -53,14 +56,25 @@ process_items() {
     local input_data="$2"
 
     # Handle control files that apply to the whole set of items.
-    handle_filter "$dir" "$input_data" || { echo "$input_data"; return; }
-    if handle_conditional "$dir" "$input_data"; then
+    if [ -f "$dir/.filter" ]; then
+        local condition on_skip
+        . "$dir/.filter" || return
+        if ! echo "$input_data" | sh -c "$condition" >/dev/null; then
+            case "${on_skip:-identity}" in
+                error) return 1 ;;
+                empty) return 0 ;;
+                *) echo "$input_data"; return ;;
+            esac
+        fi
+    fi
+    if [ -f "$dir/.conditional" ]; then
+        handle_conditional "$dir" "$input_data"
         return
     fi
     
     # Find and sort items. Using find is robust for names with spaces.
     local items
-    items=$(find "$dir" -maxdepth 1 -mindepth 1 -not -name '.*' -exec basename {} \; | sort)
+    items=$(find "$dir" -maxdepth 1 -mindepth 1 -not -name '.*' -exec basename {} \; | sort) || return
 
     if [ -z "$items" ]; then
         echo "$input_data"
@@ -107,7 +121,7 @@ handle_sample() {
 # Handles .loop file for iterative processing.
 handle_loop() {
     local dir="$1" data="$2"
-    . "$dir/.loop"
+    . "$dir/.loop" || return
 
     local i=0
     local temp_data="$data"
@@ -122,7 +136,7 @@ handle_loop() {
         esac
 
         # Process items for this iteration
-        temp_data=$(process_items "$dir" "$temp_data")
+        temp_data=$(process_items "$dir" "$temp_data") || return
 
         i=$((i+1))
         [ $i -ge 1000 ] && { >&2 echo "Loop safety limit (1000) reached."; break; }
@@ -130,35 +144,15 @@ handle_loop() {
     echo "$temp_data"
 }
 
-# Handles .filter file to gate processing.
-handle_filter() {
-    local dir="$1" data="$2"
-    [ ! -f "$dir/.filter" ] && return 0
-
-    . "$dir/.filter"
-    if ! (echo "$data" | sh -c "$condition"); then
-        case "${on_skip:-identity}" in
-            error) return 1 ;;
-            empty) echo "" ;;
-            *)     echo "$data" ;;
-        esac
-        return 1 # Indicate that processing should stop
-    fi
-    return 0 # Indicate that processing should continue
-}
-
 # Handles .conditional file for branching.
 handle_conditional() {
     local dir="$1" data="$2"
-    [ ! -f "$dir/.conditional" ] && return 1 # Not handled
-
-    . "$dir/.conditional"
+    . "$dir/.conditional" || return
     if echo "$data" | sh -c "$condition"; then
         echo "$data" | dirflow "$dir/${on_true:-/dev/null}"
     else
         echo "$data" | dirflow "$dir/${on_false:-/dev/null}"
     fi
-    return 0 # Handled
 }
 
 # --- Item Processing ---
@@ -175,7 +169,7 @@ process_item() {
     elif [ -x "$item_path" ]; then
         debug_log "$dir" "input" "$input_data" "$item_name"
         local output_data
-        output_data=$(echo "$input_data" | "$item_path")
+        output_data=$(echo "$input_data" | "$item_path") || return
         debug_log "$dir" "output" "$output_data" "$item_name"
         echo "$output_data"
     else
@@ -195,22 +189,23 @@ process_sequentially() {
         local item_path="$dir/$item"
         [ -L "$item_path" ] && continue # Skip symlinks
 
-        current_data=$(process_item "$item_path" "$current_data" "$dir" "$item")
+        current_data=$(process_item "$item_path" "$current_data" "$dir" "$item") || return
     done < <(echo "$items")
     echo "$current_data"
 }
 
 # Processes items in parallel.
-process_parallel() {
+process_parallel() (
     local dir="$1" data="$2" items="$3"
-    . "$dir/.parallel" # Source combine strategy and worker count
+    . "$dir/.parallel" || return # Source combine strategy and worker count
 
     local tmp_dir
-    tmp_dir=$(mktemp -d)
+    tmp_dir=$(mktemp -d) || return
     trap 'rm -rf "$tmp_dir"' EXIT # Cleanup tmp dir on exit
 
     export DIRFLOW_PARALLEL=true
-    local n=0
+    local n=0 next=0 status=0 pid
+    local pids=()
     while IFS= read -r item; do
         local item_path="$dir/$item"
         [ -L "$item_path" ] && continue
@@ -218,27 +213,33 @@ process_parallel() {
         # Run item processing in the background, redirecting output to a temp file.
         process_item "$item_path" "$data" "$dir" "$item" > "$tmp_dir/$n" &
 
+        pids+=("$!")
         n=$((n+1))
-        # Limit number of concurrent workers if specified.
-        if [ "${workers:-0}" -gt 0 ] && [ "$(jobs -r | wc -l)" -ge "$workers" ]; then
-            wait -n # Wait for any job to finish
+        if (( workers > 0 && n - next >= workers )); then
+            wait "${pids[next++]}" || { status=$?; break; }
         fi
     done < <(echo "$items")
 
-    wait # Wait for all remaining background jobs to finish
-    unset DIRFLOW_PARALLEL
+    # A bare wait returns success even when a worker failed. Reap every
+    # launched worker before combining output or cleaning up its files.
+    for pid in "${pids[@]:next}"; do
+        wait "$pid" || status=$?
+    done
+    (( status == 0 )) || return "$status"
 
-    # Combine results from temp files based on the chosen strategy.
-    local output
+    # The caller already buffers the combined output.
     case "${combine:-concatenate}" in
-        first) output=$(cat "$tmp_dir/0" 2>/dev/null) ;;
-        last)  output=$(cat "$tmp_dir/$((n-1))" 2>/dev/null) ;;
-        merge) output=$(paste "$tmp_dir"/* | tr '\t' '\n') ;;
-        *)     i=0; while [ $i -lt $n ]; do cat "$tmp_dir/$i"; i=$((i+1)); done ;;
+        first) cat "$tmp_dir/0" ;;
+        last)  cat "$tmp_dir/$((n-1))" ;;
+        merge) paste "$tmp_dir"/* | tr '\t' '\n' ;;
+        *)
+            local i
+            for ((i=0; i<n; i++)); do
+                cat "$tmp_dir/$i" || return
+            done
+            ;;
     esac
-
-    echo "$output"
-}
+)
 
 # --- Utility Functions ---
 
