@@ -5,7 +5,7 @@ The first script runs [schema-once](https://www.npmjs.com/package/schema-once) o
 With Node 22.18 or later and `jq` installed, run from the repository root.
 
 ```bash
-npm install -g schema-once@0.7.0
+npm install -g schema-once@0.8.0
 printf '%s\n' '{"name":"Ada"}' | ./dirflow.sh examples/11-json-validation
 ```
 
