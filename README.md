@@ -27,6 +27,10 @@ echo "5" | ./dirflow.sh examples/01-basic-pipeline
 echo "Hello World!" | ./dirflow.sh examples/02-data-processing
 ```
 
+## Failures
+
+If a script fails, dirflow returns a nonzero status, discards the failed stage's output and skips later sequential steps. Parallel siblings may already be running. Dirflow waits for them before exiting. Place validation before a parallel directory when all its scripts require valid input.
+
 ## Control Files
 
 - **`.loop`** - Iteration control (for/while/until/do-while)
@@ -40,7 +44,7 @@ Control files can be combined (e.g., `.loop` + `.parallel`).
 
 ## Examples
 
-The `examples/` directory contains 8 comprehensive examples demonstrating dirflow's capabilities:
+Run examples from the repository root.
 
 ### 1. [Basic Pipeline](examples/01-basic-pipeline/README.md)
 Sequential execution fundamentals. Generates numbers 1-10 (or custom limit), squares each number, and formats as a table. Demonstrates core dirflow behavior with data flowing between scripts.
@@ -86,4 +90,8 @@ Debug logging for pipeline development and troubleshooting:
 - **Advanced debugging**: Custom log file paths and directory structure
 - **Parallel-safe**: Unique log files for concurrent execution
 
-Each example includes working executable scripts, control files, and detailed README.md documentation with usage instructions and expected outputs.
+### 10. [Special Filenames](examples/10-special-filenames/)
+Sequential and parallel scripts with spaces in their names.
+
+### 11. [JSON Validation](examples/11-json-validation/README.md)
+Validate a customer document with `schema-once` before passing it to `jq`. Only this example needs those tools.
